@@ -25,6 +25,11 @@ body {
 
 ::selection { background: rgba(139,92,246,0.45); color: #fff; }
 
+/* Hide CRA dev error overlay iframe (extension errors keep showing it) */
+body > iframe[style*="2147483647"] { display: none !important; }
+#webpack-dev-server-client-overlay,
+#webpack-dev-server-client-overlay-div { display: none !important; }
+
 @layer base {
   :root {
     --background: 270 50% 3%;
