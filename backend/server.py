@@ -96,6 +96,18 @@ class UserOut(BaseModel):
     name: str
     email: EmailStr
     role: str
+    paid: bool = False
+
+class AdminUserOut(BaseModel):
+    id: str
+    name: str
+    email: EmailStr
+    role: str
+    paid: bool = False
+    created_at: Optional[str] = None
+
+class PaidIn(BaseModel):
+    paid: bool
 
 class MatchOut(BaseModel):
     id: str
@@ -148,12 +160,13 @@ async def register(payload: RegisterIn, response: Response):
         "email": email,
         "password_hash": hash_password(payload.password),
         "role": "user",
+        "paid": False,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     await db.users.insert_one(doc)
     token = create_access_token(user_id, email)
     set_auth_cookie(response, token)
-    return UserOut(id=user_id, name=doc["name"], email=email, role="user")
+    return UserOut(id=user_id, name=doc["name"], email=email, role="user", paid=False)
 
 @api.post("/auth/login", response_model=UserOut)
 async def login(payload: LoginIn, response: Response):
@@ -163,7 +176,7 @@ async def login(payload: LoginIn, response: Response):
         raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos")
     token = create_access_token(user["id"], email)
     set_auth_cookie(response, token)
-    return UserOut(id=user["id"], name=user["name"], email=user["email"], role=user["role"])
+    return UserOut(id=user["id"], name=user["name"], email=user["email"], role=user["role"], paid=user.get("paid", False))
 
 @api.post("/auth/logout")
 async def logout(response: Response):
@@ -172,7 +185,7 @@ async def logout(response: Response):
 
 @api.get("/auth/me", response_model=UserOut)
 async def me(user: dict = Depends(get_current_user)):
-    return UserOut(id=user["id"], name=user["name"], email=user["email"], role=user["role"])
+    return UserOut(id=user["id"], name=user["name"], email=user["email"], role=user["role"], paid=user.get("paid", False))
 
 
 # -------------------- Matches --------------------
@@ -263,7 +276,7 @@ def _score(pred_l: int, pred_v: int, real_l: int, real_v: int) -> int:
 
 @api.get("/ranking", response_model=List[RankingRow])
 async def ranking():
-    users = await db.users.find({"role": {"$ne": "admin"}}, {"_id": 0}).to_list(1000)
+    users = await db.users.find({}, {"_id": 0}).to_list(1000)
     finalized = await db.matches.find({"estado": "finalizado"}, {"_id": 0}).to_list(200)
     finalized_map = {m["id"]: m for m in finalized}
     rows: List[RankingRow] = []
@@ -301,8 +314,15 @@ class StatsOut(BaseModel):
     participants: int
     total_collected_cop: int
     entry_fee_cop: int
+    prize_first_cop: int
+    prize_second_cop: int
+    prize_third_cop: int
+    prize_first_pct: int = 70
+    prize_second_pct: int = 20
+    prize_third_pct: int = 10
 
 ENTRY_FEE_COP = 30000
+PRIZE_PCT = (70, 20, 10)
 
 @api.get("/results", response_model=List[ResultRow])
 async def my_results(user: dict = Depends(get_current_user)):
@@ -330,7 +350,7 @@ async def match_leaderboard(match_id: str, limit: int = 5, user: dict = Depends(
     preds = await db.predictions.find({"match_id": match_id}, {"_id": 0}).to_list(1000)
     user_ids = list({p["user_id"] for p in preds})
     users = await db.users.find({"id": {"$in": user_ids}}, {"_id": 0, "id": 1, "name": 1, "role": 1}).to_list(1000)
-    name_map = {u["id"]: u["name"] for u in users if u.get("role") != "admin"}
+    name_map = {u["id"]: u["name"] for u in users}
     rows: List[MatchLeaderRow] = []
     for p in preds:
         if p["user_id"] not in name_map:
@@ -345,12 +365,52 @@ async def match_leaderboard(match_id: str, limit: int = 5, user: dict = Depends(
 
 @api.get("/stats", response_model=StatsOut)
 async def stats():
-    participants = await db.users.count_documents({"role": {"$ne": "admin"}})
+    participants = await db.users.count_documents({"paid": True})
+    total = participants * ENTRY_FEE_COP
     return StatsOut(
         participants=participants,
-        total_collected_cop=participants * ENTRY_FEE_COP,
+        total_collected_cop=total,
         entry_fee_cop=ENTRY_FEE_COP,
+        prize_first_cop=total * PRIZE_PCT[0] // 100,
+        prize_second_cop=total * PRIZE_PCT[1] // 100,
+        prize_third_cop=total * PRIZE_PCT[2] // 100,
+        prize_first_pct=PRIZE_PCT[0],
+        prize_second_pct=PRIZE_PCT[1],
+        prize_third_pct=PRIZE_PCT[2],
     )
+
+
+# -------------------- Admin: Users --------------------
+@api.get("/admin/users", response_model=List[AdminUserOut])
+async def admin_list_users(_: dict = Depends(require_admin)):
+    users = await db.users.find({}, {"_id": 0, "password_hash": 0}).sort("created_at", 1).to_list(2000)
+    return [AdminUserOut(
+        id=u["id"], name=u["name"], email=u["email"], role=u["role"],
+        paid=u.get("paid", False), created_at=u.get("created_at"),
+    ) for u in users]
+
+@api.put("/admin/users/{user_id}/paid", response_model=AdminUserOut)
+async def admin_set_paid(user_id: str, payload: PaidIn, _: dict = Depends(require_admin)):
+    u = await db.users.find_one({"id": user_id}, {"_id": 0})
+    if not u:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    await db.users.update_one({"id": user_id}, {"$set": {"paid": payload.paid}})
+    u["paid"] = payload.paid
+    return AdminUserOut(
+        id=u["id"], name=u["name"], email=u["email"], role=u["role"],
+        paid=u.get("paid", False), created_at=u.get("created_at"),
+    )
+
+@api.delete("/admin/users/{user_id}")
+async def admin_delete_user(user_id: str, current: dict = Depends(require_admin)):
+    if user_id == current["id"]:
+        raise HTTPException(status_code=400, detail="No puedes eliminarte a ti mismo")
+    u = await db.users.find_one({"id": user_id}, {"_id": 0})
+    if not u:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    await db.predictions.delete_many({"user_id": user_id})
+    await db.users.delete_one({"id": user_id})
+    return {"ok": True}
 
 
 # -------------------- Health --------------------
@@ -360,12 +420,12 @@ async def root():
 
 
 # -------------------- Seed --------------------
-SEED_VERSION = "2026-ucl-knockout-v1"
-LOGO_PSG = "https://upload.wikimedia.org/wikipedia/en/a/a7/Paris_Saint-Germain_F.C..svg"
-LOGO_BAY = "https://upload.wikimedia.org/wikipedia/commons/1/1b/FC_Bayern_M%C3%BCnchen_logo_%282017%29.svg"
-LOGO_ATM = "https://upload.wikimedia.org/wikipedia/en/f/f4/Atletico_Madrid_2017_logo.svg"
-LOGO_ARS = "https://upload.wikimedia.org/wikipedia/en/5/53/Arsenal_FC.svg"
-LOGO_UCL = "https://upload.wikimedia.org/wikipedia/en/f/f5/UEFA_Champions_League.svg"
+SEED_VERSION = "2026-ucl-knockout-v2"
+LOGO_PSG = "https://a.espncdn.com/i/teamlogos/soccer/500/160.png"
+LOGO_BAY = "https://a.espncdn.com/i/teamlogos/soccer/500/132.png"
+LOGO_ATM = "https://a.espncdn.com/i/teamlogos/soccer/500/1068.png"
+LOGO_ARS = "https://a.espncdn.com/i/teamlogos/soccer/500/359.png"
+LOGO_UCL = "https://a.espncdn.com/i/leaguelogos/soccer/500/2.png"
 
 # Real Champions League 2025-26 fixtures (knockout: SF + Final)
 SEED_MATCHES = [
@@ -412,11 +472,18 @@ async def seed_admin():
             "email": email,
             "password_hash": hash_password(pwd),
             "role": "admin",
+            "paid": True,
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
         logger.info(f"Admin sembrado: {email}")
-    elif not verify_password(pwd, existing["password_hash"]):
-        await db.users.update_one({"email": email}, {"$set": {"password_hash": hash_password(pwd)}})
+    else:
+        updates = {}
+        if not verify_password(pwd, existing["password_hash"]):
+            updates["password_hash"] = hash_password(pwd)
+        if "paid" not in existing:
+            updates["paid"] = True
+        if updates:
+            await db.users.update_one({"email": email}, {"$set": updates})
 
 async def seed_matches():
     meta = await db.app_meta.find_one({"key": "seed_version"}, {"_id": 0})

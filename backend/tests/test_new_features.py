@@ -93,11 +93,18 @@ def test_stats_shape_and_math():
     assert data["total_collected_cop"] == data["participants"] * ENTRY_FEE_COP
 
 
-def test_stats_participants_excludes_admin(user):
-    # Admin must not be counted
+def test_stats_participants_paid_only(user):
+    # v2: only users with paid=True count. Admin is seeded paid=True, regular user is paid=False.
     r = requests.get(f"{API}/stats").json()
-    # Stats should equal count of role != admin in users; we know at least 'user' exists
-    assert r["participants"] >= 1
+    assert r["participants"] >= 1  # at least the paid admin
+    assert r["total_collected_cop"] == r["participants"] * ENTRY_FEE_COP
+    # Prize distribution 70/20/10
+    assert r["prize_first_pct"] == 70
+    assert r["prize_second_pct"] == 20
+    assert r["prize_third_pct"] == 10
+    assert r["prize_first_cop"] == r["total_collected_cop"] * 70 // 100
+    assert r["prize_second_cop"] == r["total_collected_cop"] * 20 // 100
+    assert r["prize_third_cop"] == r["total_collected_cop"] * 10 // 100
 
 
 # ---- /api/results ----
@@ -166,7 +173,7 @@ def test_leaderboard_pending_returns_empty(admin, user):
     assert r.json() == []
 
 
-def test_leaderboard_top5_excludes_admin_sorted(admin, user):
+def test_leaderboard_top5_includes_admin_sorted(admin, user):
     # Reopen all
     matches = requests.get(f"{API}/matches").json()
     for m in matches:
@@ -174,8 +181,7 @@ def test_leaderboard_top5_excludes_admin_sorted(admin, user):
     matches = requests.get(f"{API}/matches").json()
     target = matches[0]
 
-    # Create 6 fresh users, each predicts; admin also "tries" to predict (admins are users too via login,
-    # but we only verify exclusion based on role - admin can post predictions if logic allowed).
+    # Create 6 fresh users, each predicts
     sessions = []
     for i in range(6):
         s = _client()
@@ -186,31 +192,25 @@ def test_leaderboard_top5_excludes_admin_sorted(admin, user):
         assert r.status_code == 200
         s._name = f"LB User {i}"  # type: ignore
         sessions.append(s)
-        # Predict varying scores
         s.post(f"{API}/predictions", json={
             "match_id": target["id"],
             "goles_local": (i % 3),
             "goles_visitante": ((i + 1) % 3),
         })
 
-    # Admin also predicts (to ensure it's filtered out from leaderboard)
+    # Admin also predicts (per v2 admin participates)
     admin.post(f"{API}/predictions", json={
         "match_id": target["id"], "goles_local": 1, "goles_visitante": 1
     })
 
-    # Admin sets a result that yields different scores
+    # Admin sets a result
     admin.put(f"{API}/matches/{target['id']}/result",
               json={"goles_real_local": 1, "goles_real_visitante": 1})
 
-    # Fetch leaderboard
     r = user.get(f"{API}/matches/{target['id']}/leaderboard")
     assert r.status_code == 200
     rows = r.json()
-    # Top 5 max
     assert len(rows) <= 5
-
-    # No admin row
-    assert all(row["name"] != "Administrador" for row in rows), rows
 
     # Sorted descending by points
     pts = [row["points"] for row in rows]

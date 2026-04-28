@@ -1,24 +1,23 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { getInitials } from "../lib/api";
 import { Trophy, Medal } from "lucide-react";
+import usePolling from "../lib/usePolling";
 
 export default function Ranking() {
   const { user } = useAuth();
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const { data } = await api.get("/ranking");
-        setRows(data);
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, []);
+  usePolling(async () => {
+    try {
+      const { data } = await api.get("/ranking");
+      setRows(data);
+    } finally {
+      setLoading(false);
+    }
+  }, 20000);
 
   const podiumColors = ["text-yellow-300", "text-zinc-300", "text-amber-500"];
 

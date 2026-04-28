@@ -3,6 +3,7 @@ import { api, formatApiError, formatDate } from "../lib/api";
 import { toast } from "sonner";
 import { Check, Lock } from "lucide-react";
 import ChampionsBanner from "../components/ChampionsBanner";
+import usePolling from "../lib/usePolling";
 
 function MatchCard({ match, prediction, onSaved }) {
   const [home, setHome] = useState(prediction?.goles_local ?? "");
@@ -134,7 +135,6 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
 
   const load = async () => {
-    setLoading(true);
     try {
       const [m, p] = await Promise.all([
         api.get("/matches"),
@@ -143,13 +143,13 @@ export default function Dashboard() {
       setMatches(m.data);
       setPredictions(p.data);
     } catch (e) {
-      toast.error("No se pudieron cargar los partidos");
+      // ignore polling errors
     } finally {
       setLoading(false);
     }
   };
 
-  useEffect(() => { load(); }, []);
+  usePolling(load, 20000);
 
   const predByMatch = useMemo(() => {
     const map = {};

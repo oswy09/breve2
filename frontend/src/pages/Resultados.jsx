@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, formatDate, getInitials } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { ChevronDown, ChevronUp, Trophy, Medal, Minus } from "lucide-react";
+import usePolling from "../lib/usePolling";
 
 const POINT_BADGE = {
   3: { label: "Exacto", cls: "bg-emerald-500/15 border-emerald-400/30 text-emerald-300" },
@@ -154,16 +155,14 @@ export default function Resultados() {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const { data } = await api.get("/results");
-        setRows(data);
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, []);
+  usePolling(async () => {
+    try {
+      const { data } = await api.get("/results");
+      setRows(data);
+    } finally {
+      setLoading(false);
+    }
+  }, 20000);
 
   const totalPts = rows.reduce((s, r) => s + (r.my_points || 0), 0);
 

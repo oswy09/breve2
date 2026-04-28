@@ -193,6 +193,7 @@ def test_score_logic_and_ranking(admin):
     assert row["parciales"] == 1
 
 
-def test_ranking_excludes_admin(admin):
+def test_ranking_includes_admin(admin):
+    """Per requirement v2: admin participates and must appear in ranking."""
     rk = requests.get(f"{API}/ranking").json()
-    assert all(row["name"] != "Administrador" for row in rk)
+    assert any(row["name"] == "Administrador" for row in rk), rk
