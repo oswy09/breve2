@@ -98,6 +98,10 @@ class UserOut(BaseModel):
     role: str
     paid: bool = False
 
+class AuthOut(BaseModel):
+    user: UserOut
+    token: str
+
 class AdminUserOut(BaseModel):
     id: str
     name: str
@@ -147,7 +151,7 @@ class RankingRow(BaseModel):
 
 
 # -------------------- Auth endpoints --------------------
-@api.post("/auth/register", response_model=UserOut)
+@api.post("/auth/register", response_model=AuthOut)
 async def register(payload: RegisterIn, response: Response):
     email = payload.email.lower()
     existing = await db.users.find_one({"email": email})
@@ -166,9 +170,12 @@ async def register(payload: RegisterIn, response: Response):
     await db.users.insert_one(doc)
     token = create_access_token(user_id, email)
     set_auth_cookie(response, token)
-    return UserOut(id=user_id, name=doc["name"], email=email, role="user", paid=False)
+    return AuthOut(
+        user=UserOut(id=user_id, name=doc["name"], email=email, role="user", paid=False),
+        token=token,
+    )
 
-@api.post("/auth/login", response_model=UserOut)
+@api.post("/auth/login", response_model=AuthOut)
 async def login(payload: LoginIn, response: Response):
     email = payload.email.lower()
     user = await db.users.find_one({"email": email})
@@ -176,7 +183,10 @@ async def login(payload: LoginIn, response: Response):
         raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos")
     token = create_access_token(user["id"], email)
     set_auth_cookie(response, token)
-    return UserOut(id=user["id"], name=user["name"], email=user["email"], role=user["role"], paid=user.get("paid", False))
+    return AuthOut(
+        user=UserOut(id=user["id"], name=user["name"], email=user["email"], role=user["role"], paid=user.get("paid", False)),
+        token=token,
+    )
 
 @api.post("/auth/logout")
 async def logout(response: Response):
