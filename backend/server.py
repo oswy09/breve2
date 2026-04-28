@@ -1,74 +1,375 @@
-from fastapi import FastAPI, APIRouter
 from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
-from datetime import datetime, timezone
-
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
+import os
+import uuid
+import logging
+import bcrypt
+import jwt
+from datetime import datetime, timezone, timedelta
+from typing import List, Optional, Literal
+
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field, EmailStr
+
+
+# -------------------- DB --------------------
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
-app = FastAPI()
+JWT_SECRET = os.environ['JWT_SECRET']
+JWT_ALGORITHM = "HS256"
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+# -------------------- App --------------------
+app = FastAPI(title="Polla Breve API")
+api = APIRouter(prefix="/api")
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger("polla")
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+# -------------------- Auth helpers --------------------
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+def verify_password(plain: str, hashed: str) -> bool:
+    return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
+def create_access_token(user_id: str, email: str) -> str:
+    payload = {
+        "sub": user_id, "email": email,
+        "exp": datetime.now(timezone.utc) + timedelta(days=7),
+        "type": "access",
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+def set_auth_cookie(response: Response, token: str):
+    response.set_cookie(
+        key="access_token", value=token, httponly=True,
+        secure=True, samesite="none",
+        max_age=7 * 24 * 3600, path="/",
+    )
+
+async def get_current_user(request: Request) -> dict:
+    token = request.cookies.get("access_token")
+    if not token:
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            token = auth[7:]
+    if not token:
+        raise HTTPException(status_code=401, detail="No autenticado")
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token expirado")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Token inválido")
+    user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0, "password_hash": 0})
+    if not user:
+        raise HTTPException(status_code=401, detail="Usuario no encontrado")
+    return user
+
+async def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Solo administradores")
+    return user
+
+
+# -------------------- Models --------------------
+class RegisterIn(BaseModel):
+    name: str = Field(min_length=2, max_length=60)
+    email: EmailStr
+    password: str = Field(min_length=6, max_length=128)
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+class UserOut(BaseModel):
+    id: str
+    name: str
+    email: EmailStr
+    role: str
+
+class MatchOut(BaseModel):
+    id: str
+    equipo_local: str
+    equipo_visitante: str
+    logo_local: str
+    logo_visitante: str
+    fecha: str
+    estado: Literal["pendiente", "finalizado"]
+    goles_real_local: Optional[int] = None
+    goles_real_visitante: Optional[int] = None
+
+class PredictionIn(BaseModel):
+    match_id: str
+    goles_local: int = Field(ge=0, le=20)
+    goles_visitante: int = Field(ge=0, le=20)
+
+class PredictionOut(BaseModel):
+    id: str
+    user_id: str
+    match_id: str
+    goles_local: int
+    goles_visitante: int
+
+class MatchResultIn(BaseModel):
+    goles_real_local: int = Field(ge=0, le=20)
+    goles_real_visitante: int = Field(ge=0, le=20)
+
+class RankingRow(BaseModel):
+    user_id: str
+    name: str
+    points: int
+    exactos: int
+    ganadores: int
+    parciales: int
+
+
+# -------------------- Auth endpoints --------------------
+@api.post("/auth/register", response_model=UserOut)
+async def register(payload: RegisterIn, response: Response):
+    email = payload.email.lower()
+    existing = await db.users.find_one({"email": email})
+    if existing:
+        raise HTTPException(status_code=400, detail="El correo ya está registrado")
+    user_id = str(uuid.uuid4())
+    doc = {
+        "id": user_id,
+        "name": payload.name.strip(),
+        "email": email,
+        "password_hash": hash_password(payload.password),
+        "role": "user",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.users.insert_one(doc)
+    token = create_access_token(user_id, email)
+    set_auth_cookie(response, token)
+    return UserOut(id=user_id, name=doc["name"], email=email, role="user")
+
+@api.post("/auth/login", response_model=UserOut)
+async def login(payload: LoginIn, response: Response):
+    email = payload.email.lower()
+    user = await db.users.find_one({"email": email})
+    if not user or not verify_password(payload.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos")
+    token = create_access_token(user["id"], email)
+    set_auth_cookie(response, token)
+    return UserOut(id=user["id"], name=user["name"], email=user["email"], role=user["role"])
+
+@api.post("/auth/logout")
+async def logout(response: Response):
+    response.delete_cookie("access_token", path="/")
+    return {"ok": True}
+
+@api.get("/auth/me", response_model=UserOut)
+async def me(user: dict = Depends(get_current_user)):
+    return UserOut(id=user["id"], name=user["name"], email=user["email"], role=user["role"])
+
+
+# -------------------- Matches --------------------
+@api.get("/matches", response_model=List[MatchOut])
+async def list_matches():
+    matches = await db.matches.find({}, {"_id": 0}).sort("fecha", 1).to_list(100)
+    return matches
+
+@api.put("/matches/{match_id}/result", response_model=MatchOut)
+async def set_match_result(match_id: str, payload: MatchResultIn, _: dict = Depends(require_admin)):
+    match = await db.matches.find_one({"id": match_id}, {"_id": 0})
+    if not match:
+        raise HTTPException(status_code=404, detail="Partido no encontrado")
+    update = {
+        "goles_real_local": payload.goles_real_local,
+        "goles_real_visitante": payload.goles_real_visitante,
+        "estado": "finalizado",
+    }
+    await db.matches.update_one({"id": match_id}, {"$set": update})
+    match.update(update)
+    return match
+
+@api.put("/matches/{match_id}/reopen", response_model=MatchOut)
+async def reopen_match(match_id: str, _: dict = Depends(require_admin)):
+    match = await db.matches.find_one({"id": match_id}, {"_id": 0})
+    if not match:
+        raise HTTPException(status_code=404, detail="Partido no encontrado")
+    update = {"estado": "pendiente", "goles_real_local": None, "goles_real_visitante": None}
+    await db.matches.update_one({"id": match_id}, {"$set": update})
+    match.update(update)
+    return match
+
+
+# -------------------- Predictions --------------------
+@api.post("/predictions", response_model=PredictionOut)
+async def upsert_prediction(payload: PredictionIn, user: dict = Depends(get_current_user)):
+    match = await db.matches.find_one({"id": payload.match_id}, {"_id": 0})
+    if not match:
+        raise HTTPException(status_code=404, detail="Partido no encontrado")
+    if match["estado"] == "finalizado":
+        raise HTTPException(status_code=400, detail="El partido ya finalizó")
+    existing = await db.predictions.find_one(
+        {"user_id": user["id"], "match_id": payload.match_id}, {"_id": 0}
+    )
+    if existing:
+        await db.predictions.update_one(
+            {"id": existing["id"]},
+            {"$set": {
+                "goles_local": payload.goles_local,
+                "goles_visitante": payload.goles_visitante,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }},
+        )
+        existing.update({
+            "goles_local": payload.goles_local,
+            "goles_visitante": payload.goles_visitante,
+        })
+        return PredictionOut(**{k: existing[k] for k in ("id", "user_id", "match_id", "goles_local", "goles_visitante")})
+    doc = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "match_id": payload.match_id,
+        "goles_local": payload.goles_local,
+        "goles_visitante": payload.goles_visitante,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.predictions.insert_one(doc)
+    return PredictionOut(**{k: doc[k] for k in ("id", "user_id", "match_id", "goles_local", "goles_visitante")})
+
+@api.get("/predictions/me", response_model=List[PredictionOut])
+async def my_predictions(user: dict = Depends(get_current_user)):
+    items = await db.predictions.find({"user_id": user["id"]}, {"_id": 0}).to_list(200)
+    return [PredictionOut(**{k: x[k] for k in ("id", "user_id", "match_id", "goles_local", "goles_visitante")}) for x in items]
+
+
+# -------------------- Ranking --------------------
+def _score(pred_l: int, pred_v: int, real_l: int, real_v: int) -> int:
+    """3: exacto | 2: ganador correcto | 1: acierta goles de un equipo | 0"""
+    if pred_l == real_l and pred_v == real_v:
+        return 3
+    def sign(a, b):
+        return 0 if a == b else (1 if a > b else -1)
+    if sign(pred_l, pred_v) == sign(real_l, real_v):
+        return 2
+    if pred_l == real_l or pred_v == real_v:
+        return 1
+    return 0
+
+@api.get("/ranking", response_model=List[RankingRow])
+async def ranking():
+    users = await db.users.find({"role": {"$ne": "admin"}}, {"_id": 0}).to_list(1000)
+    finalized = await db.matches.find({"estado": "finalizado"}, {"_id": 0}).to_list(200)
+    finalized_map = {m["id"]: m for m in finalized}
+    rows: List[RankingRow] = []
+    for u in users:
+        preds = await db.predictions.find({"user_id": u["id"]}, {"_id": 0}).to_list(200)
+        pts = exactos = ganadores = parciales = 0
+        for p in preds:
+            m = finalized_map.get(p["match_id"])
+            if not m:
+                continue
+            s = _score(p["goles_local"], p["goles_visitante"], m["goles_real_local"], m["goles_real_visitante"])
+            pts += s
+            if s == 3: exactos += 1
+            elif s == 2: ganadores += 1
+            elif s == 1: parciales += 1
+        rows.append(RankingRow(user_id=u["id"], name=u["name"], points=pts, exactos=exactos, ganadores=ganadores, parciales=parciales))
+    rows.sort(key=lambda r: (-r.points, -r.exactos, -r.ganadores, r.name.lower()))
+    return rows
+
+
+# -------------------- Health --------------------
+@api.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"name": "Polla Breve API", "ok": True}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+# -------------------- Seed --------------------
+SEED_MATCHES = [
+    {
+        "equipo_local": "Real Madrid", "equipo_visitante": "Manchester City",
+        "logo_local": "https://upload.wikimedia.org/wikipedia/en/5/56/Real_Madrid_CF.svg",
+        "logo_visitante": "https://upload.wikimedia.org/wikipedia/en/e/eb/Manchester_City_FC_badge.svg",
+    },
+    {
+        "equipo_local": "Bayern Munich", "equipo_visitante": "Arsenal",
+        "logo_local": "https://upload.wikimedia.org/wikipedia/commons/1/1b/FC_Bayern_M%C3%BCnchen_logo_%282017%29.svg",
+        "logo_visitante": "https://upload.wikimedia.org/wikipedia/en/5/53/Arsenal_FC.svg",
+    },
+    {
+        "equipo_local": "PSG", "equipo_visitante": "Real Madrid",
+        "logo_local": "https://upload.wikimedia.org/wikipedia/en/a/a7/Paris_Saint-Germain_F.C..svg",
+        "logo_visitante": "https://upload.wikimedia.org/wikipedia/en/5/56/Real_Madrid_CF.svg",
+    },
+    {
+        "equipo_local": "Manchester City", "equipo_visitante": "Bayern Munich",
+        "logo_local": "https://upload.wikimedia.org/wikipedia/en/e/eb/Manchester_City_FC_badge.svg",
+        "logo_visitante": "https://upload.wikimedia.org/wikipedia/commons/1/1b/FC_Bayern_M%C3%BCnchen_logo_%282017%29.svg",
+    },
+    {
+        "equipo_local": "Arsenal", "equipo_visitante": "PSG",
+        "logo_local": "https://upload.wikimedia.org/wikipedia/en/5/53/Arsenal_FC.svg",
+        "logo_visitante": "https://upload.wikimedia.org/wikipedia/en/a/a7/Paris_Saint-Germain_F.C..svg",
+    },
+]
 
-# Include the router in the main app
-app.include_router(api_router)
+async def seed_admin():
+    email = os.environ.get("ADMIN_EMAIL", "admin@pollabreve.com").lower()
+    pwd = os.environ.get("ADMIN_PASSWORD", "Admin123!")
+    existing = await db.users.find_one({"email": email})
+    if not existing:
+        await db.users.insert_one({
+            "id": str(uuid.uuid4()),
+            "name": "Administrador",
+            "email": email,
+            "password_hash": hash_password(pwd),
+            "role": "admin",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        logger.info(f"Admin sembrado: {email}")
+    elif not verify_password(pwd, existing["password_hash"]):
+        await db.users.update_one({"email": email}, {"$set": {"password_hash": hash_password(pwd)}})
 
+async def seed_matches():
+    count = await db.matches.count_documents({})
+    if count > 0:
+        return
+    base = datetime.now(timezone.utc) + timedelta(days=2)
+    for i, m in enumerate(SEED_MATCHES):
+        await db.matches.insert_one({
+            "id": str(uuid.uuid4()),
+            **m,
+            "fecha": (base + timedelta(days=i * 2)).isoformat(),
+            "estado": "pendiente",
+            "goles_real_local": None,
+            "goles_real_visitante": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+    logger.info("Partidos sembrados")
+
+
+@app.on_event("startup")
+async def on_startup():
+    await db.users.create_index("email", unique=True)
+    await db.users.create_index("id", unique=True)
+    await db.matches.create_index("id", unique=True)
+    await db.predictions.create_index([("user_id", 1), ("match_id", 1)], unique=True)
+    await seed_admin()
+    await seed_matches()
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    client.close()
+
+
+# Mount router & CORS
+app.include_router(api)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
@@ -76,14 +377,3 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
