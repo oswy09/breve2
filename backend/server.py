@@ -107,6 +107,7 @@ class MatchOut(BaseModel):
     estado: Literal["pendiente", "finalizado"]
     goles_real_local: Optional[int] = None
     goles_real_visitante: Optional[int] = None
+    ronda: Optional[str] = None
 
 class PredictionIn(BaseModel):
     match_id: str
@@ -283,6 +284,75 @@ async def ranking():
     return rows
 
 
+# -------------------- Results & Leaderboard --------------------
+class ResultRow(BaseModel):
+    match: MatchOut
+    my_prediction: Optional[PredictionOut] = None
+    my_points: Optional[int] = None
+
+class MatchLeaderRow(BaseModel):
+    user_id: str
+    name: str
+    goles_local: int
+    goles_visitante: int
+    points: int
+
+class StatsOut(BaseModel):
+    participants: int
+    total_collected_cop: int
+    entry_fee_cop: int
+
+ENTRY_FEE_COP = 30000
+
+@api.get("/results", response_model=List[ResultRow])
+async def my_results(user: dict = Depends(get_current_user)):
+    finalized = await db.matches.find({"estado": "finalizado"}, {"_id": 0}).sort("fecha", 1).to_list(200)
+    rows: List[ResultRow] = []
+    for m in finalized:
+        pred = await db.predictions.find_one(
+            {"user_id": user["id"], "match_id": m["id"]}, {"_id": 0}
+        )
+        my_pred_out = None
+        my_points = None
+        if pred:
+            my_points = _score(pred["goles_local"], pred["goles_visitante"], m["goles_real_local"], m["goles_real_visitante"])
+            my_pred_out = PredictionOut(**{k: pred[k] for k in ("id", "user_id", "match_id", "goles_local", "goles_visitante")})
+        rows.append(ResultRow(match=MatchOut(**m), my_prediction=my_pred_out, my_points=my_points))
+    return rows
+
+@api.get("/matches/{match_id}/leaderboard", response_model=List[MatchLeaderRow])
+async def match_leaderboard(match_id: str, limit: int = 5, user: dict = Depends(get_current_user)):
+    match = await db.matches.find_one({"id": match_id}, {"_id": 0})
+    if not match:
+        raise HTTPException(status_code=404, detail="Partido no encontrado")
+    if match["estado"] != "finalizado":
+        return []
+    preds = await db.predictions.find({"match_id": match_id}, {"_id": 0}).to_list(1000)
+    user_ids = list({p["user_id"] for p in preds})
+    users = await db.users.find({"id": {"$in": user_ids}}, {"_id": 0, "id": 1, "name": 1, "role": 1}).to_list(1000)
+    name_map = {u["id"]: u["name"] for u in users if u.get("role") != "admin"}
+    rows: List[MatchLeaderRow] = []
+    for p in preds:
+        if p["user_id"] not in name_map:
+            continue
+        pts = _score(p["goles_local"], p["goles_visitante"], match["goles_real_local"], match["goles_real_visitante"])
+        rows.append(MatchLeaderRow(
+            user_id=p["user_id"], name=name_map[p["user_id"]],
+            goles_local=p["goles_local"], goles_visitante=p["goles_visitante"], points=pts,
+        ))
+    rows.sort(key=lambda r: (-r.points, r.name.lower()))
+    return rows[: max(1, min(limit, 20))]
+
+@api.get("/stats", response_model=StatsOut)
+async def stats():
+    participants = await db.users.count_documents({"role": {"$ne": "admin"}})
+    return StatsOut(
+        participants=participants,
+        total_collected_cop=participants * ENTRY_FEE_COP,
+        entry_fee_cop=ENTRY_FEE_COP,
+    )
+
+
 # -------------------- Health --------------------
 @api.get("/")
 async def root():
@@ -290,31 +360,44 @@ async def root():
 
 
 # -------------------- Seed --------------------
+SEED_VERSION = "2026-ucl-knockout-v1"
+LOGO_PSG = "https://upload.wikimedia.org/wikipedia/en/a/a7/Paris_Saint-Germain_F.C..svg"
+LOGO_BAY = "https://upload.wikimedia.org/wikipedia/commons/1/1b/FC_Bayern_M%C3%BCnchen_logo_%282017%29.svg"
+LOGO_ATM = "https://upload.wikimedia.org/wikipedia/en/f/f4/Atletico_Madrid_2017_logo.svg"
+LOGO_ARS = "https://upload.wikimedia.org/wikipedia/en/5/53/Arsenal_FC.svg"
+LOGO_UCL = "https://upload.wikimedia.org/wikipedia/en/f/f5/UEFA_Champions_League.svg"
+
+# Real Champions League 2025-26 fixtures (knockout: SF + Final)
 SEED_MATCHES = [
     {
-        "equipo_local": "Real Madrid", "equipo_visitante": "Manchester City",
-        "logo_local": "https://upload.wikimedia.org/wikipedia/en/5/56/Real_Madrid_CF.svg",
-        "logo_visitante": "https://upload.wikimedia.org/wikipedia/en/e/eb/Manchester_City_FC_badge.svg",
+        "equipo_local": "Paris Saint-Germain", "equipo_visitante": "Bayern Munich",
+        "logo_local": LOGO_PSG, "logo_visitante": LOGO_BAY,
+        "fecha": "2026-04-28T19:00:00+00:00",
+        "ronda": "Semifinal · Ida",
     },
     {
-        "equipo_local": "Bayern Munich", "equipo_visitante": "Arsenal",
-        "logo_local": "https://upload.wikimedia.org/wikipedia/commons/1/1b/FC_Bayern_M%C3%BCnchen_logo_%282017%29.svg",
-        "logo_visitante": "https://upload.wikimedia.org/wikipedia/en/5/53/Arsenal_FC.svg",
+        "equipo_local": "Atlético Madrid", "equipo_visitante": "Arsenal",
+        "logo_local": LOGO_ATM, "logo_visitante": LOGO_ARS,
+        "fecha": "2026-04-29T19:00:00+00:00",
+        "ronda": "Semifinal · Ida",
     },
     {
-        "equipo_local": "PSG", "equipo_visitante": "Real Madrid",
-        "logo_local": "https://upload.wikimedia.org/wikipedia/en/a/a7/Paris_Saint-Germain_F.C..svg",
-        "logo_visitante": "https://upload.wikimedia.org/wikipedia/en/5/56/Real_Madrid_CF.svg",
+        "equipo_local": "Bayern Munich", "equipo_visitante": "Paris Saint-Germain",
+        "logo_local": LOGO_BAY, "logo_visitante": LOGO_PSG,
+        "fecha": "2026-05-05T19:00:00+00:00",
+        "ronda": "Semifinal · Vuelta",
     },
     {
-        "equipo_local": "Manchester City", "equipo_visitante": "Bayern Munich",
-        "logo_local": "https://upload.wikimedia.org/wikipedia/en/e/eb/Manchester_City_FC_badge.svg",
-        "logo_visitante": "https://upload.wikimedia.org/wikipedia/commons/1/1b/FC_Bayern_M%C3%BCnchen_logo_%282017%29.svg",
+        "equipo_local": "Arsenal", "equipo_visitante": "Atlético Madrid",
+        "logo_local": LOGO_ARS, "logo_visitante": LOGO_ATM,
+        "fecha": "2026-05-06T19:00:00+00:00",
+        "ronda": "Semifinal · Vuelta",
     },
     {
-        "equipo_local": "Arsenal", "equipo_visitante": "PSG",
-        "logo_local": "https://upload.wikimedia.org/wikipedia/en/5/53/Arsenal_FC.svg",
-        "logo_visitante": "https://upload.wikimedia.org/wikipedia/en/a/a7/Paris_Saint-Germain_F.C..svg",
+        "equipo_local": "Finalista 1", "equipo_visitante": "Finalista 2",
+        "logo_local": LOGO_UCL, "logo_visitante": LOGO_UCL,
+        "fecha": "2026-05-30T16:00:00+00:00",
+        "ronda": "Final · Puskás Aréna, Budapest",
     },
 ]
 
@@ -336,21 +419,30 @@ async def seed_admin():
         await db.users.update_one({"email": email}, {"$set": {"password_hash": hash_password(pwd)}})
 
 async def seed_matches():
-    count = await db.matches.count_documents({})
-    if count > 0:
+    meta = await db.app_meta.find_one({"key": "seed_version"}, {"_id": 0})
+    if meta and meta.get("value") == SEED_VERSION:
         return
-    base = datetime.now(timezone.utc) + timedelta(days=2)
-    for i, m in enumerate(SEED_MATCHES):
+    # Migration: drop old seeded matches and their predictions, then reseed
+    old_matches = await db.matches.find({}, {"_id": 0, "id": 1}).to_list(500)
+    old_ids = [m["id"] for m in old_matches]
+    if old_ids:
+        await db.predictions.delete_many({"match_id": {"$in": old_ids}})
+        await db.matches.delete_many({"id": {"$in": old_ids}})
+    for m in SEED_MATCHES:
         await db.matches.insert_one({
             "id": str(uuid.uuid4()),
             **m,
-            "fecha": (base + timedelta(days=i * 2)).isoformat(),
             "estado": "pendiente",
             "goles_real_local": None,
             "goles_real_visitante": None,
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
-    logger.info("Partidos sembrados")
+    await db.app_meta.update_one(
+        {"key": "seed_version"},
+        {"$set": {"key": "seed_version", "value": SEED_VERSION}},
+        upsert=True,
+    )
+    logger.info(f"Partidos sembrados (version={SEED_VERSION})")
 
 
 @app.on_event("startup")

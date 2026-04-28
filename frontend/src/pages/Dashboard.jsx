@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, formatApiError, formatDate } from "../lib/api";
 import { toast } from "sonner";
 import { Check, Lock } from "lucide-react";
+import ChampionsBanner from "../components/ChampionsBanner";
 
 function MatchCard({ match, prediction, onSaved }) {
   const [home, setHome] = useState(prediction?.goles_local ?? "");
@@ -48,8 +49,8 @@ function MatchCard({ match, prediction, onSaved }) {
 
   return (
     <div className="card-surface p-6 animate-fade-up" data-testid={`match-card-${match.id}`}>
-      <div className="flex items-center justify-between mb-4">
-        <span className="label-eyebrow">{formatDate(match.fecha)}</span>
+      <div className="flex items-center justify-between mb-1">
+        <span className="label-eyebrow !text-purple-300/80">{match.ronda || "Champions"}</span>
         {finalized ? (
           <span className="text-[11px] uppercase tracking-[0.18em] font-bold text-emerald-300 bg-emerald-500/10 border border-emerald-500/20 px-2 py-1 rounded-md inline-flex items-center gap-1">
             <Check className="w-3 h-3" /> Finalizado
@@ -60,6 +61,7 @@ function MatchCard({ match, prediction, onSaved }) {
           </span>
         )}
       </div>
+      <div className="text-xs text-zinc-500 mb-4">{formatDate(match.fecha)}</div>
 
       <div className="flex items-center justify-between gap-4 mb-5">
         <div className="flex flex-col items-center gap-2 flex-1 min-w-0">
@@ -164,6 +166,7 @@ export default function Dashboard() {
 
   return (
     <div className="max-w-6xl mx-auto px-4 py-10">
+      <ChampionsBanner />
       <div className="mb-8 animate-fade-up">
         <span className="label-eyebrow">Próximos partidos</span>
         <h1 className="font-display font-black text-4xl sm:text-5xl mt-1 tracking-tight">

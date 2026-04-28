@@ -1,7 +1,7 @@
 import { Link, NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 import { getInitials } from "../lib/api";
-import { Trophy, ShieldCheck, LogOut, LayoutGrid } from "lucide-react";
+import { Trophy, ShieldCheck, LogOut, LayoutGrid, ListChecks } from "lucide-react";
 
 export default function Header() {
   const { user, logout } = useAuth();
@@ -34,6 +34,9 @@ export default function Header() {
           <nav className="hidden md:flex items-center gap-1">
             <NavLink to="/" end className={linkClass} data-testid="nav-matches">
               <LayoutGrid className="w-4 h-4" /> Partidos
+            </NavLink>
+            <NavLink to="/resultados" className={linkClass} data-testid="nav-results">
+              <ListChecks className="w-4 h-4" /> Resultados
             </NavLink>
             <NavLink to="/ranking" className={linkClass} data-testid="nav-ranking">
               <Trophy className="w-4 h-4" /> Ranking
@@ -79,6 +82,9 @@ export default function Header() {
         <nav className="md:hidden border-t border-white/5 px-2 py-2 flex items-center gap-1 overflow-x-auto">
           <NavLink to="/" end className={linkClass}>
             <LayoutGrid className="w-4 h-4" /> Partidos
+          </NavLink>
+          <NavLink to="/resultados" className={linkClass}>
+            <ListChecks className="w-4 h-4" /> Resultados
           </NavLink>
           <NavLink to="/ranking" className={linkClass}>
             <Trophy className="w-4 h-4" /> Ranking

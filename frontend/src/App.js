@@ -8,6 +8,7 @@ import Login from "@/pages/Login";
 import Register from "@/pages/Register";
 import Dashboard from "@/pages/Dashboard";
 import Ranking from "@/pages/Ranking";
+import Resultados from "@/pages/Resultados";
 import Admin from "@/pages/Admin";
 
 function Shell({ children }) {
@@ -46,6 +47,10 @@ function App() {
           <Route
             path="/ranking"
             element={<Protected><Shell><Ranking /></Shell></Protected>}
+          />
+          <Route
+            path="/resultados"
+            element={<Protected><Shell><Resultados /></Shell></Protected>}
           />
           <Route
             path="/admin"
